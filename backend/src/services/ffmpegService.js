@@ -34,7 +34,7 @@ function probeMedia(filePath, mtimeMs) {
   return new Promise((resolve) => {
     const args = [
       '-v', 'error',
-      '-show_entries', 'stream=codec_type,codec_name',
+      '-show_entries', 'stream=codec_type,codec_name,codec_tag_string',
       '-of', 'json',
       filePath,
     ];
@@ -53,6 +53,7 @@ function probeMedia(filePath, mtimeMs) {
 
         const result = {
           videoCodec: videoStream?.codec_name ? videoStream.codec_name.toLowerCase() : null,
+          videoTag: videoStream?.codec_tag_string ? videoStream.codec_tag_string.toLowerCase() : null,
           audioCodec: audioStream?.codec_name ? audioStream.codec_name.toLowerCase() : null,
         };
 
@@ -88,37 +89,41 @@ function decideStreamMode(format, probe) {
   // If ffprobe was unavailable, remux non-native containers and direct-stream native ones
   if (!probe) {
     return containerOk
-      ? { mode: 'direct', transcodeAudio: false }
-      : { mode: 'remux', transcodeAudio: true };
+      ? { mode: 'direct', transcodeAudio: false, tagHevc: false }
+      : { mode: 'remux', transcodeAudio: true, tagHevc: false };
   }
 
+  const isHevc = probe.videoCodec === 'hevc';
+  const needsHevcTagFix = isHevc && probe.videoTag !== 'hvc1';
   const audioCodec = probe.audioCodec;
   const audioOk = !audioCodec || BROWSER_AUDIO_CODECS.has(audioCodec);
 
-  if (containerOk && audioOk) {
-    return { mode: 'direct', transcodeAudio: false };
+  if (containerOk && audioOk && !needsHevcTagFix) {
+    return { mode: 'direct', transcodeAudio: false, tagHevc: false };
   }
 
-  // Needs remuxing (non-MP4 container) and/or audio transcoding (e.g. AC3/DTS/EAC3 -> AAC)
+  // Needs remuxing (non-MP4 container, hev1 -> hvc1 tag fix) and/or audio transcoding
   const canCopyAudio = !audioCodec || MP4_COPY_AUDIO_CODECS.has(audioCodec);
   return {
     mode: 'remux',
     transcodeAudio: !canCopyAudio,
+    tagHevc: isHevc,
   };
 }
 
 /**
  * Stream a video file through FFmpeg as fragmented MP4 (video copy, optional
- * audio transcode to stereo AAC 192k) directly to the Express response.
+ * hvc1 tag for HEVC, optional audio transcode to stereo AAC 192k) directly
+ * to the Express response.
  *
  * Automatically kills the FFmpeg child process when the client disconnects.
  *
  * @param {string} filePath
- * @param {{ transcodeAudio: boolean }} options
+ * @param {{ transcodeAudio: boolean, tagHevc?: boolean }} options
  * @param {import('express').Request} req
  * @param {import('express').Response} res
  */
-function streamRemuxedVideo(filePath, { transcodeAudio }, req, res) {
+function streamRemuxedVideo(filePath, { transcodeAudio, tagHevc = false }, req, res) {
   const args = [
     '-hide_banner',
     '-loglevel', 'error',
@@ -129,6 +134,10 @@ function streamRemuxedVideo(filePath, { transcodeAudio }, req, res) {
     '-map', '0:a:0?',
     '-c:v', 'copy',
   ];
+
+  if (tagHevc) {
+    args.push('-tag:v', 'hvc1');
+  }
 
   if (transcodeAudio) {
     args.push('-c:a', 'aac', '-ac', '2', '-b:a', '192k');

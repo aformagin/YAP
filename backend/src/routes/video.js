@@ -105,10 +105,10 @@ router.get('/:id/stream', authMiddleware, async (req, res, next) => {
     }
 
     const probe = await probeMedia(filePath, stat.mtimeMs);
-    const { mode, transcodeAudio } = decideStreamMode(video.format, probe);
+    const { mode, transcodeAudio, tagHevc } = decideStreamMode(video.format, probe);
 
     if (mode === 'remux') {
-      return streamRemuxedVideo(filePath, { transcodeAudio }, req, res);
+      return streamRemuxedVideo(filePath, { transcodeAudio, tagHevc }, req, res);
     }
 
     const fileSize = stat.size;
