@@ -72,7 +72,6 @@
             <video
               :key="modalVideo.id"
               :src="getVideoStreamUrl(modalVideo.id)"
-              :type="mimeType(modalVideo.format)"
               class="video-modal__player"
               controls
               autoplay
@@ -95,20 +94,6 @@ import NeumorphicButton from '../components/NeumorphicButton.vue';
 const store = useVideoStore();
 
 const modalVideo = ref(null);
-
-const MIME_MAP = {
-  mp4: 'video/mp4',
-  webm: 'video/webm',
-  ogg: 'video/ogg',
-  mkv: 'video/x-matroska',
-  avi: 'video/x-msvideo',
-  mov: 'video/quicktime',
-  m4v: 'video/mp4',
-};
-
-function mimeType(format) {
-  return MIME_MAP[format?.toLowerCase()] || 'video/mp4';
-}
 
 function openModal(video) {
   modalVideo.value = video;

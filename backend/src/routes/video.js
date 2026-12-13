@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const { authMiddleware, adminMiddleware } = require('../middleware/auth');
 const { scanVideoLibrary, getAllVideos, getVideoById, getVideoStream, scanState } = require('../services/videoService');
+const { probeMedia, decideStreamMode, streamRemuxedVideo } = require('../services/ffmpegService');
 
 const router = express.Router();
 
@@ -74,81 +75,94 @@ router.get('/scan/status', authMiddleware, (req, res) => {
 
 // ---------------------------------------------------------------------------
 // GET /api/videos/:id/stream  (authenticated)
-// HTTP 206 Partial Content — required for seeking in <video> elements.
+// Direct HTTP 206 Partial Content for browser-native containers/audio;
+// FFmpeg remux (-c:v copy) + optional audio-only transcode to AAC for
+// incompatible containers (.mkv/.avi/.mov) or audio codecs (AC3/DTS/EAC3).
 // ---------------------------------------------------------------------------
-router.get('/:id/stream', authMiddleware, (req, res) => {
-  const id = parseInt(req.params.id, 10);
-  if (!Number.isInteger(id) || id <= 0) {
-    return res.status(400).json({ error: 'BadRequest', message: 'Invalid video ID' });
-  }
-
-  const video = getVideoById(id);
-  if (!video) {
-    return res.status(404).json({ error: 'NotFound', message: 'Video not found' });
-  }
-
-  const { filePath } = getVideoStream(video);
-
-  if (!fs.existsSync(filePath)) {
-    return res.status(404).json({ error: 'NotFound', message: 'Video file missing from disk' });
-  }
-
-  let stat;
+router.get('/:id/stream', authMiddleware, async (req, res, next) => {
   try {
-    stat = fs.statSync(filePath);
-  } catch {
-    return res.status(500).json({ error: 'InternalError', message: 'Could not stat video file' });
-  }
-
-  const fileSize = stat.size;
-  const contentType = MIME_TYPES[video.format] || 'video/mp4';
-  const range = req.headers.range;
-
-  if (range) {
-    const parts = range.replace(/bytes=/, '').split('-');
-    const start = parseInt(parts[0], 10);
-    const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
-
-    if (isNaN(start) || isNaN(end) || start < 0 || end >= fileSize || start > end) {
-      res.setHeader('Content-Range', `bytes */${fileSize}`);
-      return res.status(416).json({ error: 'RangeNotSatisfiable', message: 'Invalid range' });
+    const id = parseInt(req.params.id, 10);
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({ error: 'BadRequest', message: 'Invalid video ID' });
     }
 
-    const chunkSize = end - start + 1;
-    res.writeHead(206, {
-      'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-      'Accept-Ranges': 'bytes',
-      'Content-Length': chunkSize,
-      'Content-Type': contentType,
-    });
+    const video = getVideoById(id);
+    if (!video) {
+      return res.status(404).json({ error: 'NotFound', message: 'Video not found' });
+    }
 
-    const stream = fs.createReadStream(filePath, { start, end });
-    stream.on('error', (err) => {
-      console.error('[VideoStream] Read error:', err.message);
-      if (!res.headersSent) {
-        res.status(500).json({ error: 'InternalError', message: 'Stream error' });
-      } else {
-        res.destroy();
-      }
-    });
-    stream.pipe(res);
-  } else {
-    res.writeHead(200, {
-      'Content-Length': fileSize,
-      'Content-Type': contentType,
-      'Accept-Ranges': 'bytes',
-    });
+    const { filePath } = getVideoStream(video);
 
-    const stream = fs.createReadStream(filePath);
-    stream.on('error', (err) => {
-      console.error('[VideoStream] Read error:', err.message);
-      if (!res.headersSent) {
-        res.status(500).json({ error: 'InternalError', message: 'Stream error' });
-      } else {
-        res.destroy();
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({ error: 'NotFound', message: 'Video file missing from disk' });
+    }
+
+    let stat;
+    try {
+      stat = fs.statSync(filePath);
+    } catch {
+      return res.status(500).json({ error: 'InternalError', message: 'Could not stat video file' });
+    }
+
+    const probe = await probeMedia(filePath, stat.mtimeMs);
+    const { mode, transcodeAudio } = decideStreamMode(video.format, probe);
+
+    if (mode === 'remux') {
+      return streamRemuxedVideo(filePath, { transcodeAudio }, req, res);
+    }
+
+    const fileSize = stat.size;
+    const contentType = MIME_TYPES[video.format] || 'video/mp4';
+    const range = req.headers.range;
+
+    if (range) {
+      const parts = range.replace(/bytes=/, '').split('-');
+      const start = parseInt(parts[0], 10);
+      const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+
+      if (isNaN(start) || isNaN(end) || start < 0 || end >= fileSize || start > end) {
+        res.setHeader('Content-Range', `bytes */${fileSize}`);
+        return res.status(416).json({ error: 'RangeNotSatisfiable', message: 'Invalid range' });
       }
-    });
-    stream.pipe(res);
+
+      const chunkSize = end - start + 1;
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': chunkSize,
+        'Content-Type': contentType,
+      });
+
+      const stream = fs.createReadStream(filePath, { start, end });
+      stream.on('error', (err) => {
+        console.error('[VideoStream] Read error:', err.message);
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'InternalError', message: 'Stream error' });
+        } else {
+          res.destroy();
+        }
+      });
+      stream.pipe(res);
+    } else {
+      res.writeHead(200, {
+        'Content-Length': fileSize,
+        'Content-Type': contentType,
+        'Accept-Ranges': 'bytes',
+      });
+
+      const stream = fs.createReadStream(filePath);
+      stream.on('error', (err) => {
+        console.error('[VideoStream] Read error:', err.message);
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'InternalError', message: 'Stream error' });
+        } else {
+          res.destroy();
+        }
+      });
+      stream.pipe(res);
+    }
+  } catch (err) {
+    next(err);
   }
 });
 
